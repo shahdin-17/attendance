@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NFC card reader test</title>
+<style>
+  :root {
+    --bg: #f6f7f4; --surface: #ffffff; --ink: #1b2420; --muted: #5d6a63;
+    --line: #d9ded8; --ok: #1d7a46; --okbg: #e3f3ea; --bad: #b3261e; --badbg: #fbe7e5;
+    --accent: #1d4f91; --onaccent: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #121714; --surface: #1a211d; --ink: #e8eee9; --muted: #98a59d;
+      --line: #2c3631; --ok: #62d08f; --okbg: #17301f; --bad: #ff8a80; --badbg: #3a1a18;
+      --accent: #7fb1f0; --onaccent: #0b1420;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font-family: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+    line-height: 1.5; padding: 20px 16px 40px;
+  }
+  main { max-width: 520px; margin: 0 auto; }
+  h1 { font-size: 1.35rem; margin: 0 0 4px; }
+  p.sub { margin: 0 0 20px; color: var(--muted); }
+  button {
+    font: inherit; font-weight: 600; cursor: pointer; border: 0; border-radius: 10px;
+    padding: 14px 18px; width: 100%; background: var(--accent); color: var(--onaccent);
+  }
+  button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--line); width: auto; padding: 8px 14px; font-weight: 500; }
+  button:disabled { opacity: .5; cursor: default; }
+  button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  #status { margin: 16px 0; padding: 12px 14px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); }
+  #status.ok { background: var(--okbg); border-color: var(--ok); color: var(--ok); }
+  #status.bad { background: var(--badbg); border-color: var(--bad); color: var(--bad); }
+  #result { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin-bottom: 18px; }
+  #result .label { color: var(--muted); font-size: .85rem; }
+  .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; word-break: break-all; }
+  #uid { font-size: 1.5rem; font-weight: 700; margin: 4px 0 4px; min-height: 2.2rem; }
+  #raw { font-size: .85rem; color: var(--muted); margin-bottom: 12px; min-height: 1.3rem; }
+  #records { font-size: .9rem; color: var(--muted); word-break: break-all; margin-bottom: 12px; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  #count { color: var(--muted); font-size: .9rem; }
+  h2 { font-size: 1rem; margin: 22px 0 8px; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { display: flex; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); margin-bottom: 6px; font-size: .92rem; }
+  li span { color: var(--muted); white-space: nowrap; }
+  .empty { color: var(--muted); }
+  .flash { animation: flash .5s ease; }
+  @keyframes flash { from { background: var(--okbg); } to { background: var(--surface); } }
+  @media (prefers-reduced-motion: reduce) { .flash { animation: none; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>NFC card reader test</h1>
+  <p class="sub">Checks that this phone can read a sticker's unique ID.</p>
+
+  <button id="start">Start scanning</button>
+  <div id="status" role="status" aria-live="polite">Press Start scanning, then hold a card against the back of the phone.</div>
+
+  <div id="result">
+    <div class="label">Card ID (this is what goes in the Cards sheet)</div>
+    <div id="uid" class="mono">Nothing scanned yet</div>
+    <div id="raw" class="mono"></div>
+    <div class="label">Data stored on the card</div>
+    <div id="records">&ndash;</div>
+    <div class="row">
+      <button id="copy" class="ghost" disabled>Copy ID</button>
+      <span id="count"></span>
+    </div>
+  </div>
+
+  <h2>Scan history</h2>
+  <ul id="history"><li class="empty">No scans yet.</li></ul>
+</main>
+
+<script>
+(function () {
+  var startBtn = document.getElementById('start');
+  var statusEl = document.getElementById('status');
+  var uidEl = document.getElementById('uid');
+  var rawEl = document.getElementById('raw');
+  var recEl = document.getElementById('records');
+  var copyBtn = document.getElementById('copy');
+  var countEl = document.getElementById('count');
+  var histEl = document.getElementById('history');
+  var resultEl = document.getElementById('result');
+
+  var lastUid = '';
+  var controller = null;
+  var scanLog = [];
+  var seen = {};
+  var seenCount = 0;
+  var lastSeenAt = 0;
+  var lastSeenUid = '';
+  var DEBOUNCE_MS = 1500;
+
+  function setStatus(msg, kind) {
+    statusEl.textContent = msg;
+    statusEl.className = kind || '';
+  }
+
+  if (!window.isSecureContext) {
+    setStatus('This page must be opened over HTTPS (for example from GitHub Pages). Web NFC does not work on plain http or from a local file.', 'bad');
+    startBtn.disabled = true;
+    return;
+  }
+  if (!('NDEFReader' in window)) {
+    setStatus('Web NFC is not available here. Open this page in Chrome on an Android phone with NFC.', 'bad');
+    startBtn.disabled = true;
+    return;
+  }
+
+  // Android reports the ID like "04:a2:b3:c4:d5:e6:f7". We store it as 04A2B3C4D5E6F7.
+  function normalizeUid(raw) {
+    return String(raw || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+  }
+
+  function decodeRecord(r) {
+    try {
+      if (r.recordType === 'url' || r.recordType === 'text' || r.recordType === 'absolute-url') {
+        return r.recordType + ': ' + new TextDecoder(r.encoding || 'utf-8').decode(r.data);
+      }
+      return r.recordType;
+    } catch (e) { return r.recordType; }
+  }
+
+  function renderHistory() {
+    histEl.textContent = '';
+    if (!scanLog.length) {
+      var e = document.createElement('li');
+      e.className = 'empty';
+      e.textContent = 'No scans yet.';
+      histEl.appendChild(e);
+      return;
+    }
+    scanLog.slice(0, 10).forEach(function (h) {
+      var li = document.createElement('li');
+      var code = document.createElement('code');
+      code.className = 'mono';
+      code.textContent = h.uid;
+      var span = document.createElement('span');
+      span.textContent = h.time;
+      li.appendChild(code);
+      li.appendChild(span);
+      histEl.appendChild(li);
+    });
+  }
+
+  function setScanning(on) {
+    startBtn.textContent = on ? 'Stop scanning' : 'Start scanning';
+  }
+
+  function stopScanning() {
+    if (controller) { controller.abort(); controller = null; }
+    setScanning(false);
+    setStatus('Scanning stopped. Press Start scanning to continue.', '');
+  }
+
+  function handleReading(event) {
+    var uid = normalizeUid(event.serialNumber);
+    var now = Date.now();
+    var recs = Array.prototype.map.call(event.message ? event.message.records : [], decodeRecord);
+
+    uidEl.textContent = uid || 'No ID returned';
+    rawEl.textContent = event.serialNumber ? 'as reported: ' + event.serialNumber : '';
+    recEl.textContent = recs.length ? recs.join(' | ') : 'Empty (nothing written on the card)';
+    copyBtn.disabled = !uid;
+    lastUid = uid;
+
+    if (!uid) {
+      setStatus('The card was read but this phone gave no ID. Try another phone or update Chrome.', 'bad');
+      return;
+    }
+
+    // Android can fire several reads while a card is held still: log it only once.
+    var repeat = (uid === lastSeenUid && now - lastSeenAt < DEBOUNCE_MS);
+    lastSeenUid = uid;
+    lastSeenAt = now;
+    if (repeat) return;
+
+    if (!seen[uid]) { seen[uid] = true; seenCount++; }
+    countEl.textContent = seenCount + (seenCount === 1 ? ' different card' : ' different cards') + ' seen';
+    scanLog.unshift({ uid: uid, time: new Date().toLocaleTimeString() });
+    renderHistory();
+    setStatus('Card read successfully.', 'ok');
+    if (navigator.vibrate) navigator.vibrate(120);
+    resultEl.classList.remove('flash');
+    void resultEl.offsetWidth;
+    resultEl.classList.add('flash');
+  }
+
+  startBtn.addEventListener('click', async function () {
+    if (controller) { stopScanning(); return; }
+    try {
+      var reader = new NDEFReader();
+      // Handlers are attached before scan() so no early tap is missed.
+      reader.onreading = handleReading;
+      reader.onreadingerror = function () {
+        setStatus('A card was detected but could not be read. Hold it still against the back of the phone and try again.', 'bad');
+      };
+      controller = new AbortController();
+      await reader.scan({ signal: controller.signal });
+      setScanning(true);
+      setStatus('Ready. Hold a card against the back of the phone.', '');
+    } catch (err) {
+      controller = null;
+      setScanning(false);
+      if (err && err.name === 'NotAllowedError') {
+        setStatus('Permission was denied. Allow NFC for this site in Chrome settings, then try again.', 'bad');
+      } else if (err && err.name === 'NotSupportedError') {
+        setStatus('NFC is turned off or not supported. Turn on NFC in the phone settings, then try again.', 'bad');
+      } else {
+        setStatus('Could not start scanning: ' + (err && err.message ? err.message : err), 'bad');
+      }
+    }
+  });
+
+  copyBtn.addEventListener('click', function () {
+    if (!lastUid || !navigator.clipboard || !navigator.clipboard.writeText) return;
+    navigator.clipboard.writeText(lastUid).then(function () {
+      copyBtn.textContent = 'Copied';
+      setTimeout(function () { copyBtn.textContent = 'Copy ID'; }, 1200);
+    });
+  });
+})();
+</script>
+</body>
+</html>
